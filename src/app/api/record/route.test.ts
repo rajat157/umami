@@ -12,6 +12,7 @@ vi.hoisted(() => {
 
 vi.mock('@/lib/detect', () => ({
   getClientInfo: vi.fn(),
+  hasBlockedCountry: vi.fn(),
   hasBlockedIp: vi.fn(),
 }));
 

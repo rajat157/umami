@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from 'vitest';
-import { getLocation, hasBlockedIp } from './detect';
+import { getLocation, hasBlockedCountry, hasBlockedIp } from './detect';
 import { getIpAddress } from './ip';
 
 const IP = '127.0.0.1';
@@ -116,4 +116,19 @@ test('hasBlockedIp: allows traffic when the ASN database cannot be loaded', asyn
   vi.spyOn(console, 'error').mockImplementation(() => {});
 
   await expect(hasBlockedIp('43.156.0.1')).resolves.toBe(false);
+});
+
+test('hasBlockedCountry: matches IGNORE_COUNTRY codes case-insensitively', () => {
+  vi.stubEnv('IGNORE_COUNTRY', 'bd, CN');
+
+  expect(hasBlockedCountry('BD')).toBe(true);
+  expect(hasBlockedCountry('cn')).toBe(true);
+  expect(hasBlockedCountry('US')).toBe(false);
+  expect(hasBlockedCountry(undefined)).toBe(false);
+
+  vi.unstubAllEnvs();
+});
+
+test('hasBlockedCountry: allows all countries when IGNORE_COUNTRY is unset', () => {
+  expect(hasBlockedCountry('BD')).toBe(false);
 });

@@ -8,7 +8,7 @@ import { isbot } from 'isbot';
 import clickhouse from '@/lib/clickhouse';
 import { CACHE_TOKEN_TYPE, EVENT_TYPE } from '@/lib/constants';
 import { getSalt, hash, secret, uuid } from '@/lib/crypto';
-import { getClientInfo, hasBlockedIp } from '@/lib/detect';
+import { getClientInfo, hasBlockedCountry, hasBlockedIp } from '@/lib/detect';
 import { createToken, parseToken } from '@/lib/jwt';
 import { fetchWebsite } from '@/lib/load';
 import { parseRequest } from '@/lib/request';
@@ -26,6 +26,7 @@ vi.mock('@/lib/clickhouse', () => ({ default: { enabled: false } }));
 
 vi.mock('@/lib/detect', () => ({
   getClientInfo: vi.fn(),
+  hasBlockedCountry: vi.fn(),
   hasBlockedIp: vi.fn(),
 }));
 
@@ -53,6 +54,7 @@ vi.mock('isbot', () => ({
 const parseRequestMock = vi.mocked(parseRequest);
 const getClientInfoMock = vi.mocked(getClientInfo);
 const hasBlockedIpMock = vi.mocked(hasBlockedIp);
+const hasBlockedCountryMock = vi.mocked(hasBlockedCountry);
 const fetchWebsiteMock = vi.mocked(fetchWebsite);
 const isbotMock = vi.mocked(isbot);
 const createSessionMock = vi.mocked(createSession);
@@ -104,7 +106,13 @@ function makeComputedSessionId(
   const createdAt = new Date(timestamp * 1000);
   const sessionSalt = getSalt(process.env.SALT_ROTATION, createdAt);
 
-  return uuid(sourceId, defaultClientInfo.ip, defaultClientInfo.userAgent, sessionSalt, distinctId ?? '');
+  return uuid(
+    sourceId,
+    defaultClientInfo.ip,
+    defaultClientInfo.userAgent,
+    sessionSalt,
+    distinctId ?? '',
+  );
 }
 
 beforeEach(() => {
@@ -117,6 +125,7 @@ beforeEach(() => {
 
   isbotMock.mockReturnValue(false);
   hasBlockedIpMock.mockResolvedValue(false);
+  hasBlockedCountryMock.mockReturnValue(false);
   fetchWebsiteMock.mockResolvedValue({ id: WEBSITE_ID } as any);
   getClientInfoMock.mockResolvedValue({ ...defaultClientInfo } as any);
   createSessionMock.mockResolvedValue(undefined as any);
@@ -279,6 +288,20 @@ describe('IP blocklist', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: { code: 'forbidden', status: 403 },
     });
+    expect(saveEventMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('country blocklist', () => {
+  test('returns 403 when the client country is blocked', async () => {
+    hasBlockedCountryMock.mockReturnValue(true);
+
+    const response = await callPOST({
+      type: 'event',
+      payload: { website: WEBSITE_ID, url: '/' },
+    });
+
+    expect(response.status).toBe(403);
     expect(saveEventMock).not.toHaveBeenCalled();
   });
 });
