@@ -1,16 +1,21 @@
 # Backups
 
-Every day around 03:00 UTC, Vercel Cron calls `/cron/backup`. It saves the whole database as one zip
+Every day around 03:00 UTC, Vercel Cron calls `/cron/backup`. It saves your Umami data as one zip
 in the private Blob store `umami-backups`, which is separate from the database.
 
-- **Inside the zip:** one CSV per table (open in Excel or Sheets) and `manifest.json` with row counts.
-  `website_event.csv` has the pageviews and events. `website.csv` maps website IDs to names.
+- **Inside the zip:** CSV files (open in Excel or Sheets) and `manifest.json` with row counts. Big
+  tables are folders with one file per day, such as `website_event/2027-01-01.csv` for pageviews and
+  events. `website.csv` maps website IDs to names.
+- **Not inside:** session recordings (`session_replay`). `pnpm db:backup --recordings` includes them.
+- **Light on the database:** days that didn't change are copied from the previous backup. Neon's free
+  plan suspends a database after 5 GB of transfer a month, so reading everything daily would lock it.
 - **Kept:** the newest 30 backups, plus the first of each month for 12 months.
 - **Treat zips as secret.** They hold password hashes, 2FA secrets and visitor data.
 
 ## Read the data while the database is down
 
-Vercel dashboard > Storage > `umami-backups` > download the newest zip. Umami itself isn't needed.
+Vercel dashboard > Storage > `umami-backups` > `umami-backups/daily` > download the
+newest zip. Umami itself isn't needed.
 
 ## Get Umami running again
 
@@ -30,7 +35,7 @@ Events after the last backup, and visits while the database was down, are not in
 
 ## Run one by hand
 
-`pnpm db:backup [file.zip]` writes a backup of `DATABASE_URL` to your machine. To check the
+`pnpm db:backup [file.zip] [--recordings]` writes a backup of `DATABASE_URL` to your machine. To check the
 daily runs, open Vercel > Observability > Schedules > Cron Jobs > View Logs. A failed run logs
 `Backup failed` and is not retried until the next day.
 
