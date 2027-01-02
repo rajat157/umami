@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { del, get, list, put } from '@vercel/blob';
 import { createBackup } from '@/lib/backup/archive';
+import { deleteOldRecordings } from '@/lib/backup/recordings';
 import { getExpiredBackups } from '@/lib/backup/retention';
 
 export const dynamic = 'force-dynamic';
@@ -89,6 +90,11 @@ export async function GET(request: Request) {
 
     if (expired.length) await del(expired);
 
+    const recordingsDeleted = await deleteOldRecordings(databaseUrl).catch(error => {
+      console.error('Deleting old recordings failed', error);
+      return null;
+    });
+
     const result = {
       pathname,
       size,
@@ -96,6 +102,7 @@ export async function GET(request: Request) {
       reusedDays,
       tables: manifest.tables,
       deleted: expired.length,
+      recordingsDeleted,
     };
     console.log('Backup saved', JSON.stringify(result));
 
