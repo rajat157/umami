@@ -1,6 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "installCommand": "npx --yes pnpm@12.3.4 install --frozen-lockfile",
+  "crons": [{ "path": "/cron/backup", "schedule": "0 3 * * *" }],
   "git": {
     "deploymentEnabled": {
       "claude/project-thread-vntpcs": false

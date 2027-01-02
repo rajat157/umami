@@ -1,0 +1,40 @@
+# Backups
+
+Every day around 03:00 UTC, Vercel Cron calls `/cron/backup`. It saves the whole database as one zip
+in the private Blob store `umami-backups`, which is separate from the database.
+
+- **Inside the zip:** one CSV per table (open in Excel or Sheets) and `manifest.json` with row counts.
+  `website_event.csv` has the pageviews and events. `website.csv` maps website IDs to names.
+- **Kept:** the newest 30 backups, plus the first of each month for 12 months.
+- **Treat zips as secret.** They hold password hashes, 2FA secrets and visitor data.
+
+## Read the data while the database is down
+
+Vercel dashboard > Storage > `umami-backups` > download the newest zip. Umami itself isn't needed.
+
+## Get Umami running again
+
+1. Download the newest zip, as above.
+2. Create a new, empty Postgres database (for example in Vercel > Storage > Neon).
+3. Load the backup, using the new database's direct (unpooled) URL:
+
+   ```bash
+   RESTORE_DATABASE_URL='postgresql://...' pnpm db:restore umami-YYYY-MM-DD.zip
+   ```
+
+   It stops without changing anything if that database already holds Umami data.
+4. In the Vercel project, point `DATABASE_URL` and `DATABASE_URL_UNPOOLED` at the new database and
+   redeploy. Keep `APP_SECRET` the same.
+
+Events after the last backup, and visits while the database was down, are not in the zip.
+
+## Run one by hand
+
+`pnpm db:backup [file.zip]` writes a backup of `DATABASE_URL` to your machine. To check the
+daily runs, open Vercel > Observability > Schedules > Cron Jobs > View Logs. A failed run logs
+`Backup failed` and is not retried until the next day.
+
+## Setup
+
+- A **private** Blob store connected to the project.
+- `CRON_SECRET`, a random string. Without it the endpoint refuses every call.
