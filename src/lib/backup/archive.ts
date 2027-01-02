@@ -8,12 +8,39 @@ import { from as copyFrom, to as copyTo } from 'pg-copy-streams';
 
 const MANIFEST = 'manifest.json';
 const MIGRATIONS_TABLE = '_prisma_migrations';
+const UNDATED = 'undated';
+
+// Session recordings are bulky, so they are left out unless asked for.
+const RECORDINGS_TABLE = 'session_replay';
+
+// Tables that grow all the time are stored as one file per UTC day of `created_at`. Days that did
+// not change are taken from the previous backup instead of being read from the database again:
+// hosted databases limit how much data may leave them each month.
+const DAILY_TABLES = new Set([
+  'error_event',
+  'event_data',
+  'heatmap_event',
+  'revenue',
+  'session',
+  'session_data',
+  'session_link',
+  'website_event',
+]);
 
 export interface BackupManifest {
-  format: 1;
+  format: 1 | 2;
   createdAt: string;
   lastMigration: string | null;
   tables: Record<string, number>;
+  /** Table > day > row count and content hash. */
+  days?: Record<string, Record<string, string>>;
+  skipped?: string[];
+}
+
+export interface BackupOptions {
+  /** An earlier backup file to take unchanged days from. */
+  previous?: string;
+  includeRecordings?: boolean;
 }
 
 function connect(connectionString: string) {
@@ -57,8 +84,39 @@ async function getLastMigration(client: Client, schema: string): Promise<string 
   return result.rows[0]?.migration_name ?? null;
 }
 
-/** Writes every table as a CSV file into one zip, all read from a single point in time. */
-export async function createBackup(connectionString: string, file: string) {
+async function getDays(client: Client, target: string) {
+  const { rows } = await client.query<{ day: string; fingerprint: string }>(
+    `select coalesce(to_char(created_at, 'YYYY-MM-DD'), '${UNDATED}') as day,
+            count(*) || ':' || sum(hashtextextended(t::text, 0)) as fingerprint
+     from ${target} t group by 1 order by 1`,
+  );
+
+  return rows;
+}
+
+function getDayFilter(day: string) {
+  return day === UNDATED
+    ? 'created_at is null'
+    : `created_at >= '${day}' and created_at < date '${day}' + 1`;
+}
+
+async function readPrevious(file?: string) {
+  if (!file) return null;
+
+  const zip = await JSZip.loadAsync(await readFile(file));
+  const entry = zip.file(MANIFEST);
+  const manifest: BackupManifest | null = entry ? JSON.parse(await entry.async('string')) : null;
+
+  return manifest?.days ? { zip, days: manifest.days } : null;
+}
+
+/** Writes the tables as CSV files into one zip, all read from a single point in time. */
+export async function createBackup(
+  connectionString: string,
+  file: string,
+  { previous, includeRecordings = false }: BackupOptions = {},
+) {
+  const before = await readPrevious(previous);
   const { client, schema } = connect(connectionString);
   await client.connect();
 
@@ -71,31 +129,68 @@ export async function createBackup(connectionString: string, file: string) {
 
     if (!columns.size) throw new Error(`No tables found in schema "${schema}".`);
 
+    const skipped = includeRecordings ? [] : [RECORDINGS_TABLE];
+    const days: Record<string, Record<string, string>> = {};
     const manifest: BackupManifest = {
-      format: 1,
+      format: 2,
       createdAt: new Date().toISOString(),
       lastMigration: await getLastMigration(client, schema),
       tables: {},
+      days,
+      skipped,
     };
     const zip = new JSZip();
+    let reusedDays = 0;
+    let bytesRead = 0;
 
     // The zip reads its entries one after another. Each generator starts its COPY only when its
     // turn comes, because a Postgres connection can run one COPY at a time.
-    for (const [table, names] of columns) {
-      const target = `${escapeIdentifier(schema)}.${escapeIdentifier(table)}`;
-      const sql = `copy ${target} (${names.map(escapeIdentifier).join(', ')}) to stdout with (format csv, header)`;
-
+    const addCopy = (name: string, table: string, source: string) => {
       zip.file(
-        `${table}.csv`,
+        name,
         Readable.from(
           (async function* () {
-            const stream = client.query(copyTo(sql));
-            yield* stream;
-            manifest.tables[table] = stream.rowCount;
+            const stream = client.query(
+              copyTo(`copy ${source} to stdout with (format csv, header)`),
+            );
+            for await (const chunk of stream) {
+              bytesRead += chunk.length;
+              yield chunk;
+            }
+            manifest.tables[table] += stream.rowCount;
           })(),
           { objectMode: false },
         ),
       );
+    };
+
+    for (const [table, names] of columns) {
+      if (skipped.includes(table)) continue;
+
+      const target = `${escapeIdentifier(schema)}.${escapeIdentifier(table)}`;
+      const list = names.map(escapeIdentifier).join(', ');
+      manifest.tables[table] = 0;
+
+      if (!DAILY_TABLES.has(table)) {
+        addCopy(`${table}.csv`, table, `${target} (${list})`);
+        continue;
+      }
+
+      days[table] = {};
+
+      for (const { day, fingerprint } of await getDays(client, target)) {
+        const name = `${table}/${day}.csv`;
+        const unchanged = before?.days[table]?.[day] === fingerprint && before.zip.file(name);
+        days[table][day] = fingerprint;
+
+        if (unchanged) {
+          zip.file(name, await unchanged.async('nodebuffer'));
+          manifest.tables[table] += Number(fingerprint.split(':')[0]);
+          reusedDays += 1;
+        } else {
+          addCopy(name, table, `(select ${list} from ${target} where ${getDayFilter(day)})`);
+        }
+      }
     }
 
     // Last entry, so the row counts above are known by the time it is read.
@@ -114,11 +209,15 @@ export async function createBackup(connectionString: string, file: string) {
       createWriteStream(file),
     );
 
-    if (Object.keys(manifest.tables).length !== columns.size) {
-      throw new Error('Backup is incomplete: some tables were not written.');
+    for (const [table, parts] of Object.entries(days)) {
+      const expected = Object.values(parts).reduce((sum, v) => sum + Number(v.split(':')[0]), 0);
+
+      if (manifest.tables[table] !== expected) {
+        throw new Error(`${table}: saved ${manifest.tables[table]} rows, expected ${expected}.`);
+      }
     }
 
-    return { manifest, size: (await stat(file)).size };
+    return { manifest, size: (await stat(file)).size, bytesRead, reusedDays };
   } finally {
     await client.end();
   }
@@ -164,21 +263,27 @@ export async function restoreBackup(connectionString: string, file: string) {
     );
 
     for (const table of tables) {
-      const csv = zip.file(`${table}.csv`);
+      const parts = manifest.days?.[table]
+        ? Object.keys(manifest.days[table]).map(day => `${table}/${day}.csv`)
+        : [`${table}.csv`];
+      let rowCount = 0;
 
-      if (!csv) throw new Error(`Backup is damaged: ${table}.csv is missing.`);
+      for (const name of parts) {
+        const csv = zip.file(name);
 
-      // Name the columns, so a backup from an older version still fits a newer table.
-      const header = (await csv.async('string')).split(/\r?\n/, 1)[0];
-      const stream = client.query(
-        copyFrom(`copy ${qualify(table)} (${header}) from stdin with (format csv, header)`),
-      );
-      await pipeline(csv.nodeStream(), stream);
+        if (!csv) throw new Error(`Backup is damaged: ${name} is missing.`);
 
-      if (stream.rowCount !== manifest.tables[table]) {
-        throw new Error(
-          `${table}: restored ${stream.rowCount} rows, expected ${manifest.tables[table]}.`,
+        // Name the columns, so a backup from an older version still fits a newer table.
+        const header = (await csv.async('string')).split(/\r?\n/, 1)[0];
+        const stream = client.query(
+          copyFrom(`copy ${qualify(table)} (${header}) from stdin with (format csv, header)`),
         );
+        await pipeline(csv.nodeStream(), stream);
+        rowCount += stream.rowCount;
+      }
+
+      if (rowCount !== manifest.tables[table]) {
+        throw new Error(`${table}: restored ${rowCount} rows, expected ${manifest.tables[table]}.`);
       }
     }
 
