@@ -12,6 +12,14 @@ in the private Blob store `umami-backups`, which is separate from the database.
 - **Kept:** the newest 30 backups, plus the first of each month for 12 months.
 - **Treat zips as secret.** They hold password hashes, 2FA secrets and visitor data.
 
+## Old recordings are deleted
+
+After each good backup, the same job deletes session recordings older than 14 days, so they can't
+fill the database. Visits saved under Replays are kept. Stats are not touched. The cutoff is
+`KEEP_RECORDINGS_DAYS` in `src/lib/backup/recordings.ts`.
+
+`umami-backups/umami-2027-01-02.zip` is a full copy from 2 January 2027 with the recordings up to then.
+
 ## Read the data while the database is down
 
 Vercel dashboard > Storage > `umami-backups` > `umami-backups/daily` > download the
